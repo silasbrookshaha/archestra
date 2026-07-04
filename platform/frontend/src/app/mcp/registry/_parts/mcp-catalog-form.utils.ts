@@ -34,13 +34,9 @@ export function transformFormToApiData(
 
   // Handle local configuration
   if (values.serverType === "local" && values.localConfig) {
-    // Parse arguments string into array
-    const argumentsArray = values.localConfig.arguments
-      ? values.localConfig.arguments
-          .split("\n")
-          .map((arg) => arg.trim())
-          .filter((arg) => arg.length > 0)
-      : [];
+    const argumentsArray = parseLocalConfigArguments(
+      values.localConfig.arguments,
+    );
 
     data.localConfig = {
       command: values.localConfig.command || undefined,
@@ -801,6 +797,62 @@ export function transformExternalCatalogToFormValues(
     scope: "personal",
     teams: [],
   } as McpCatalogFormValues;
+}
+
+function parseLocalConfigArguments(value: string): string[] {
+  const trimmedValue = value.trim();
+  if (!trimmedValue) {
+    return [];
+  }
+
+  const jsonArguments = parseJsonArguments(trimmedValue);
+  if (jsonArguments) {
+    return jsonArguments;
+  }
+
+  return value
+    .split("\n")
+    .map((arg) => arg.trim())
+    .filter((arg) => arg.length > 0);
+}
+
+function parseJsonArguments(value: string): string[] | null {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (isStringArray(parsed)) {
+      return parsed;
+    }
+
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      "args" in parsed &&
+      isStringArray(parsed.args)
+    ) {
+      return parsed.args;
+    }
+
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      "arguments" in parsed &&
+      isStringArray(parsed.arguments)
+    ) {
+      return parsed.arguments;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === "string")
+  );
 }
 
 function buildStaticHeaderUserConfig(
