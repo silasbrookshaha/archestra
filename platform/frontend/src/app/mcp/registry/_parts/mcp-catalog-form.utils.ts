@@ -11,6 +11,21 @@ import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 
 type McpCatalogApiData =
   archestraApiTypes.CreateInternalMcpCatalogItemData["body"];
+type LocalConfigFormValues = NonNullable<McpCatalogFormValues["localConfig"]>;
+type LocalConfigEnvironment = LocalConfigFormValues["environment"];
+type LocalConfigEnvFrom = NonNullable<LocalConfigFormValues["envFrom"]>;
+
+type PastedLocalConfig = {
+  command?: string;
+  arguments?: string[];
+  environment?: LocalConfigEnvironment;
+  envFrom?: LocalConfigEnvFrom;
+  dockerImage?: string;
+  transportType?: "stdio" | "streamable-http";
+  httpPort?: number;
+  httpPath?: string;
+  serviceAccount?: string;
+};
 
 // Transform function to convert form values to API format
 export function transformFormToApiData(
@@ -34,28 +49,43 @@ export function transformFormToApiData(
 
   // Handle local configuration
   if (values.serverType === "local" && values.localConfig) {
-    // Parse arguments string into array
-    const argumentsArray = values.localConfig.arguments
-      ? values.localConfig.arguments
-          .split("\n")
-          .map((arg) => arg.trim())
-          .filter((arg) => arg.length > 0)
-      : [];
+    const pastedConfig = parsePastedLocalConfig(
+      values.localConfig.arguments,
+    );
+    const argumentsArray =
+      pastedConfig?.arguments ??
+      parseNewlineSeparatedArguments(values.localConfig.arguments);
+    const environment =
+      values.localConfig.environment.length > 0
+        ? values.localConfig.environment
+        : (pastedConfig?.environment ?? []);
+    const envFrom =
+      values.localConfig.envFrom && values.localConfig.envFrom.length > 0
+        ? values.localConfig.envFrom
+        : pastedConfig?.envFrom;
 
     data.localConfig = {
-      command: values.localConfig.command || undefined,
+      command:
+        values.localConfig.command || pastedConfig?.command || undefined,
       arguments: argumentsArray.length > 0 ? argumentsArray : undefined,
-      environment: values.localConfig.environment,
+      environment,
       envFrom:
-        values.localConfig.envFrom?.filter((e) => e.name.trim().length > 0) ||
+        envFrom?.filter((e) => e.name.trim().length > 0) || undefined,
+      dockerImage:
+        values.localConfig.dockerImage || pastedConfig?.dockerImage || undefined,
+      transportType:
+        pastedConfig?.transportType ||
+        values.localConfig.transportType ||
         undefined,
-      dockerImage: values.localConfig.dockerImage || undefined,
-      transportType: values.localConfig.transportType || undefined,
       httpPort: values.localConfig.httpPort
         ? Number(values.localConfig.httpPort)
-        : undefined,
-      httpPath: values.localConfig.httpPath || undefined,
-      serviceAccount: values.localConfig.serviceAccount || undefined,
+        : pastedConfig?.httpPort,
+      httpPath:
+        pastedConfig?.httpPath || values.localConfig.httpPath || undefined,
+      serviceAccount:
+        values.localConfig.serviceAccount ||
+        pastedConfig?.serviceAccount ||
+        undefined,
       imagePullSecrets:
         values.localConfig.imagePullSecrets?.filter((s) => {
           if (s.source === "existing") return s.name.trim().length > 0;
@@ -801,6 +831,252 @@ export function transformExternalCatalogToFormValues(
     scope: "personal",
     teams: [],
   } as McpCatalogFormValues;
+}
+
+function parsePastedLocalConfig(value: string): PastedLocalConfig | null {
+  const trimmedValue = value.trim();
+  if (!trimmedValue) {
+    return null;
+  }
+
+  try {
+    return localConfigFromUnknown(JSON.parse(trimmedValue));
+  } catch {
+    return null;
+  }
+}
+
+function localConfigFromUnknown(value: unknown): PastedLocalConfig | null {
+  if (isStringArray(value)) {
+    return { arguments: value };
+  }
+
+  const record = objectRecord(value);
+  if (!record) {
+    return null;
+  }
+
+  const serverRecord = unwrapSingleServerConfig(record);
+  const config = serverRecord ?? record;
+  const argumentsArray = parseConfigArguments(config);
+  const environment = parseConfigEnvironment(config.env ?? config.environment);
+  const envFrom = parseConfigEnvFrom(config.envFrom);
+  const url = stringValue(config.url);
+  const transportType = parseTransportType(
+    config.type ?? config.transportType,
+    url,
+  );
+
+  return {
+    command: stringValue(config.command),
+    arguments: argumentsArray,
+    environment,
+    envFrom,
+    dockerImage: stringValue(config.dockerImage ?? config.image),
+    transportType,
+    httpPort: numberValue(config.httpPort) ?? parsePortFromUrl(url),
+    httpPath: stringValue(config.httpPath) ?? parsePathFromUrl(url),
+    serviceAccount: stringValue(config.serviceAccount),
+  };
+}
+
+function parseNewlineSeparatedArguments(value: string): string[] {
+  return value
+    .split("\n")
+    .map((arg) => arg.trim())
+    .filter((arg) => arg.length > 0);
+}
+
+function unwrapSingleServerConfig(
+  record: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const servers = objectRecord(record.servers ?? record.mcpServers);
+  if (!servers) {
+    return null;
+  }
+
+  const entries = Object.values(servers).flatMap((server) => {
+    const parsed = objectRecord(server);
+    return parsed ? [parsed] : [];
+  });
+  return entries.length === 1 ? entries[0] : null;
+}
+
+function parseConfigArguments(
+  record: Record<string, unknown>,
+): string[] | undefined {
+  const args = record.args ?? record.arguments;
+  return isStringArray(args) ? args : undefined;
+}
+
+function parseConfigEnvironment(
+  value: unknown,
+): LocalConfigEnvironment | undefined {
+  if (Array.isArray(value)) {
+    const environment = value.flatMap((item) => {
+      const record = objectRecord(item);
+      const key = stringValue(record?.key ?? record?.name);
+      if (!key) {
+        return [];
+      }
+
+      return [
+        {
+          key,
+          type: parseEnvironmentType(record?.type) ?? "plain_text",
+          value: stringValue(record?.value),
+          promptOnInstallation: Boolean(record?.promptOnInstallation),
+          required: Boolean(record?.required),
+          description: stringValue(record?.description),
+        },
+      ];
+    });
+
+    return environment.length > 0 ? environment : undefined;
+  }
+
+  const record = objectRecord(value);
+  if (!record) {
+    return undefined;
+  }
+
+  const environment = Object.entries(record).flatMap(([key, envValue]) => {
+    const config = objectRecord(envValue);
+    const valueString = config
+      ? stringValue(config.value)
+      : stringValue(envValue);
+    const promptOnInstallation =
+      Boolean(config?.promptOnInstallation) ||
+      isPlaceholderValue(valueString);
+
+    return [
+      {
+        key,
+        type:
+          parseEnvironmentType(config?.type) ??
+          (promptOnInstallation ? "secret" : "plain_text"),
+        value: promptOnInstallation ? undefined : valueString,
+        promptOnInstallation,
+        required: Boolean(config?.required) || promptOnInstallation,
+        description: stringValue(config?.description),
+      },
+    ];
+  });
+
+  return environment.length > 0 ? environment : undefined;
+}
+
+function parseConfigEnvFrom(value: unknown): LocalConfigEnvFrom | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  const envFrom = value.flatMap((item) => {
+    const record = objectRecord(item);
+    const type = record?.type;
+    const name = stringValue(record?.name);
+    if ((type !== "secret" && type !== "configMap") || !name) {
+      return [];
+    }
+
+    return [{ type, name, prefix: stringValue(record.prefix) }];
+  });
+
+  return envFrom.length > 0 ? envFrom : undefined;
+}
+
+function parseTransportType(
+  value: unknown,
+  url?: string,
+): "stdio" | "streamable-http" | undefined {
+  if (value === "stdio" || value === "streamable-http") {
+    return value;
+  }
+  if (value === "http" || value === "remote" || url) {
+    return "streamable-http";
+  }
+  return undefined;
+}
+
+function parseEnvironmentType(
+  value: unknown,
+): "plain_text" | "secret" | "boolean" | "number" | undefined {
+  return value === "plain_text" ||
+    value === "secret" ||
+    value === "boolean" ||
+    value === "number"
+    ? value
+    : undefined;
+}
+
+function parsePortFromUrl(value?: string): number | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  try {
+    const url = new URL(value);
+    return url.port ? Number(url.port) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parsePathFromUrl(value?: string): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  try {
+    const url = new URL(value);
+    return url.pathname && url.pathname !== "/" ? url.pathname : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPlaceholderValue(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+
+  return (
+    /^\$\{input:[^}]+}$/.test(value) ||
+    /^<[^>]+>$/.test(value) ||
+    /^(YOUR|REPLACE|INSERT|PASTE)_[A-Z0-9_]+(_HERE)?$/.test(value)
+  );
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringValue(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return undefined;
+}
+
+function numberValue(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 function buildStaticHeaderUserConfig(
