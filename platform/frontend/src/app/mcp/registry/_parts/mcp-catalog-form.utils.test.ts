@@ -7,6 +7,182 @@ import {
 } from "./mcp-catalog-form.utils";
 
 describe("transformFormToApiData", () => {
+  function buildLocalValues(
+    argumentsValue: string,
+    overrides: Partial<NonNullable<McpCatalogFormValues["localConfig"]>> = {},
+  ): McpCatalogFormValues {
+    return {
+      name: "Local MCP",
+      description: "",
+      icon: null,
+      serverType: "local",
+      serverUrl: "",
+      authMethod: "none",
+      includeBearerPrefix: true,
+      authHeaderName: "",
+      additionalHeaders: [],
+      oauthConfig: undefined,
+      enterpriseManagedConfig: null,
+      localConfig: {
+        command: "node",
+        arguments: argumentsValue,
+        environment: [],
+        envFrom: [],
+        dockerImage: "",
+        transportType: "stdio",
+        httpPort: "",
+        httpPath: "/mcp",
+        serviceAccount: "",
+        imagePullSecrets: [],
+        ...overrides,
+      },
+      deploymentSpecYaml: "",
+      originalDeploymentSpecYaml: "",
+      oauthClientSecretVaultPath: "",
+      oauthClientSecretVaultKey: "",
+      localConfigVaultPath: "",
+      localConfigVaultKey: "",
+      labels: [],
+      scope: "personal",
+      teams: [],
+    };
+  }
+
+  it("parses newline-separated local MCP arguments", () => {
+    const result = transformFormToApiData(
+      buildLocalValues("/path/to/server.js\n--verbose"),
+    );
+
+    expect(result.localConfig?.arguments).toEqual([
+      "/path/to/server.js",
+      "--verbose",
+    ]);
+  });
+
+  it("parses JSON array local MCP arguments", () => {
+    const result = transformFormToApiData(
+      buildLocalValues(
+        JSON.stringify(["--transport", "stdio", '{"debug":true}'], null, 2),
+      ),
+    );
+
+    expect(result.localConfig?.arguments).toEqual([
+      "--transport",
+      "stdio",
+      '{"debug":true}',
+    ]);
+  });
+
+  it("parses local MCP arguments from a copied JSON config object", () => {
+    const result = transformFormToApiData(
+      buildLocalValues(
+        JSON.stringify(
+          {
+            command: "node",
+            args: ["server.js", "--transport", "stdio"],
+          },
+          null,
+          2,
+        ),
+        { command: "" },
+      ),
+    );
+
+    expect(result.localConfig).toMatchObject({
+      command: "node",
+      arguments: ["server.js", "--transport", "stdio"],
+    });
+  });
+
+  it("parses local MCP environment values from a copied JSON config object", () => {
+    const result = transformFormToApiData(
+      buildLocalValues(
+        JSON.stringify(
+          {
+            command: "docker",
+            args: ["run", "-i", "mcp/server"],
+            env: {
+              API_TOKEN: "<token>",
+              DEBUG: "true",
+            },
+          },
+          null,
+          2,
+        ),
+        { command: "", environment: [] },
+      ),
+    );
+
+    expect(result.localConfig?.environment).toEqual([
+      {
+        key: "API_TOKEN",
+        type: "secret",
+        value: undefined,
+        promptOnInstallation: true,
+        required: true,
+        description: undefined,
+      },
+      {
+        key: "DEBUG",
+        type: "plain_text",
+        value: "true",
+        promptOnInstallation: false,
+        required: false,
+        description: undefined,
+      },
+    ]);
+  });
+
+  it("unwraps a single server from copied MCP server config", () => {
+    const result = transformFormToApiData(
+      buildLocalValues(
+        JSON.stringify(
+          {
+            mcpServers: {
+              filesystem: {
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        { command: "" },
+      ),
+    );
+
+    expect(result.localConfig).toMatchObject({
+      command: "npx",
+      arguments: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+    });
+  });
+
+  it("parses streamable-http details from copied local MCP config", () => {
+    const result = transformFormToApiData(
+      buildLocalValues(
+        JSON.stringify({
+          command: "server",
+          type: "http",
+          url: "http://localhost:8123/custom-mcp",
+        }),
+        {
+          command: "",
+          transportType: "stdio",
+          httpPort: "",
+          httpPath: "",
+        },
+      ),
+    );
+
+    expect(result.localConfig).toMatchObject({
+      command: "server",
+      transportType: "streamable-http",
+      httpPort: 8123,
+      httpPath: "/custom-mcp",
+    });
+  });
+
   it("maps custom auth and additional headers into userConfig", () => {
     const values: McpCatalogFormValues = {
       name: "Header MCP",
